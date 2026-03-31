@@ -1,0 +1,11 @@
+{
+  "name": "kinopiohub-cpp",
+  "version-string": "0.1.0",
+  "description": "Modern C++20 KinopioHub SDK on top of NATS",
+  "license": "GPL-3.0-or-later",
+  "dependencies": [
+    "catch2",
+    "cnats",
+    "nlohmann-json"
+  ]
+}
