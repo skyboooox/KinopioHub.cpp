@@ -39,6 +39,18 @@
 
 # debug information files
 *.dwo
+
+# CMake build outputs
 build/
-cmake/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
 .DS_Store
+AGENTS.md
+PLAN.md
+plans

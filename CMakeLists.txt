@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
   KinopioHub
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "Modern C++20 SDK for KinopioHub on top of NATS"
   LANGUAGES C CXX
 )
@@ -16,12 +16,14 @@ option(BUILD_TESTING "Build tests" ON)
 option(BUILD_INTEGRATION_TESTS "Build integration tests" OFF)
 option(KINOPIO_BUILD_EXAMPLES "Build examples" ON)
 option(KINOPIO_ENABLE_INSTALL "Enable install and package export rules" ON)
+option(KINOPIO_BUILD_LEAF_RUNTIME "Build the optional local leaf runtime target" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL QUIET)
 find_package(cnats CONFIG QUIET)
 find_package(nlohmann_json CONFIG QUIET)
 
@@ -46,6 +48,17 @@ if(NOT cnats_FOUND)
   if(TARGET nats_static AND NOT TARGET cnats::nats_static)
     add_library(cnats::nats_static ALIAS nats_static)
   endif()
+endif()
+
+set(KINOPIO_CNATS_COMPAT_INCLUDE_DIR "")
+if(NOT cnats_FOUND
+   AND DEFINED cnats_SOURCE_DIR
+   AND EXISTS "${cnats_SOURCE_DIR}/src/nats.h"
+   AND NOT EXISTS "${cnats_SOURCE_DIR}/src/nats/nats.h")
+  set(KINOPIO_CNATS_COMPAT_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/cnats-include")
+  set(KINOPIO_CNATS_LEGACY_HEADER "nats.h")
+  file(MAKE_DIRECTORY "${KINOPIO_CNATS_COMPAT_INCLUDE_DIR}/nats")
+  file(WRITE "${KINOPIO_CNATS_COMPAT_INCLUDE_DIR}/nats/nats.h" "#pragma once\n#include <${KINOPIO_CNATS_LEGACY_HEADER}>\n")
 endif()
 
 if(NOT nlohmann_json_FOUND)
@@ -81,6 +94,7 @@ target_include_directories(kinopiohub
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE
+    ${KINOPIO_CNATS_COMPAT_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
@@ -120,6 +134,40 @@ set_target_properties(kinopiohub PROPERTIES
   EXPORT_NAME kinopiohub
 )
 
+if(KINOPIO_BUILD_LEAF_RUNTIME)
+  add_library(kinopiohub_leaf
+    src/leaf/auto_leaf.cpp
+    src/leaf/leaf_runtime.cpp
+  )
+  add_library(KinopioHub::kinopiohub_leaf ALIAS kinopiohub_leaf)
+
+  target_include_directories(kinopiohub_leaf
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+
+  target_compile_features(kinopiohub_leaf PUBLIC cxx_std_20)
+  target_link_libraries(kinopiohub_leaf
+    PUBLIC
+      KinopioHub::kinopiohub
+  )
+  if(WIN32)
+    target_link_libraries(kinopiohub_leaf PUBLIC ws2_32)
+  endif()
+
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(kinopiohub_leaf PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
+  set_target_properties(kinopiohub_leaf PROPERTIES
+    OUTPUT_NAME kinopiohub_leaf
+    EXPORT_NAME kinopiohub_leaf
+  )
+endif()
+
 if(KINOPIO_BUILD_EXAMPLES)
   add_executable(connection_example examples/connection.cpp)
   target_link_libraries(connection_example PRIVATE KinopioHub::kinopiohub)
@@ -135,6 +183,17 @@ if(KINOPIO_BUILD_EXAMPLES)
 
   add_executable(scope_example examples/scope.cpp)
   target_link_libraries(scope_example PRIVATE KinopioHub::kinopiohub)
+
+  add_executable(interop_fixture_example examples/interop_fixture.cpp)
+  target_link_libraries(interop_fixture_example PRIVATE KinopioHub::kinopiohub)
+
+  if(KINOPIO_BUILD_LEAF_RUNTIME)
+    add_executable(leaf_runtime_example examples/leaf_runtime.cpp)
+    target_link_libraries(leaf_runtime_example PRIVATE KinopioHub::kinopiohub_leaf)
+
+    add_executable(auto_leaf_example examples/auto_leaf.cpp)
+    target_link_libraries(auto_leaf_example PRIVATE KinopioHub::kinopiohub_leaf)
+  endif()
 endif()
 
 if(BUILD_TESTING)
@@ -165,6 +224,32 @@ if(BUILD_TESTING)
   target_include_directories(kinopiohub_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   catch_discover_tests(kinopiohub_unit_tests)
 
+  if(KINOPIO_BUILD_LEAF_RUNTIME)
+    add_executable(kinopiohub_leaf_unit_tests
+      tests/unit/test_auto_leaf.cpp
+      tests/unit/test_leaf.cpp
+    )
+    target_link_libraries(kinopiohub_leaf_unit_tests
+      PRIVATE
+        KinopioHub::kinopiohub_leaf
+        Catch2::Catch2WithMain
+    )
+    target_include_directories(kinopiohub_leaf_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    catch_discover_tests(kinopiohub_leaf_unit_tests)
+  endif()
+
+  if(KINOPIO_ENABLE_INSTALL AND cnats_FOUND AND nlohmann_json_FOUND)
+    configure_file(
+      tests/package_smoke/run_package_smoke.cmake.in
+      ${CMAKE_CURRENT_BINARY_DIR}/run_package_smoke.cmake
+      @ONLY
+    )
+    add_test(
+      NAME kinopiohub_package_smoke
+      COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/run_package_smoke.cmake
+    )
+  endif()
+
   if(BUILD_INTEGRATION_TESTS)
     add_executable(kinopiohub_integration_tests tests/integration/test_integration.cpp)
     target_link_libraries(kinopiohub_integration_tests
@@ -185,6 +270,16 @@ if(KINOPIO_ENABLE_INSTALL)
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   )
 
+  if(KINOPIO_BUILD_LEAF_RUNTIME)
+    install(
+      TARGETS kinopiohub_leaf
+      EXPORT KinopioHubTargets
+      ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+      LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+  endif()
+
   install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
   install(FILES README.md README_CN.md docs/capabilities.md DESTINATION ${CMAKE_INSTALL_DATADIR}/KinopioHub)
 
@@ -194,6 +289,8 @@ if(KINOPIO_ENABLE_INSTALL)
     NAMESPACE KinopioHub::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/KinopioHub
   )
+
+  set(KINOPIO_PACKAGE_LEAF_DEPENDENCIES "")
 
   configure_package_config_file(
     cmake/KinopioHubConfig.cmake.in

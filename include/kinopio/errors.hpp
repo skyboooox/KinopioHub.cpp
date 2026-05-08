@@ -46,4 +46,9 @@ public:
   using KinopioError::KinopioError;
 };
 
+class LeafRuntimeError : public KinopioError {
+public:
+  using KinopioError::KinopioError;
+};
+
 }  // namespace kinopio

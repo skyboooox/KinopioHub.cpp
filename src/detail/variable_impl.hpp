@@ -37,7 +37,6 @@ private:
   VariableImpl(std::shared_ptr<HubImpl> hub, std::string scopeName, std::string variableName);
 
   void startValueTracking();
-  void subscribeValueTrackerLocked(std::unique_lock<std::mutex>& lock);
   void removeSubscription(std::size_t id) noexcept;
   void removeService() noexcept;
   [[nodiscard]] bool isDuplicateLocked(const ByteBuffer& bytes) const;
@@ -53,8 +52,7 @@ private:
   ByteBuffer lastPublished_;
   bool disposed_{false};
   std::size_t nextSubscriptionId_{1};
-  StateListenerHandle stateListener_;
-  std::shared_ptr<transport::ISubscription> valueTracker_;
+  std::optional<std::size_t> valueTrackerRegistrationId_;
   std::unordered_map<std::size_t, std::shared_ptr<SubscriptionRegistration>> subscriptions_;
   std::shared_ptr<ServiceRegistration> service_;
 };

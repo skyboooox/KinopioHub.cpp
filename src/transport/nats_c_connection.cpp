@@ -99,6 +99,18 @@ bool hasTlsScheme(const std::vector<std::string>& servers) {
   });
 }
 
+bool allServersUseTlsScheme(const std::vector<std::string>& servers) {
+  return !servers.empty() && std::all_of(servers.begin(), servers.end(), [](const auto& server) {
+           return server.rfind("tls://", 0) == 0;
+         });
+}
+
+struct ReconnectDelayState final {
+  std::chrono::milliseconds retryDelay;
+  std::chrono::milliseconds maxRetryDelay;
+  double backoffFactor;
+};
+
 }  // namespace
 
 NatsCConnection::NatsCConnection(KinopioOptions options, StateCallback stateCallback, ErrorCallback errorCallback)
@@ -108,7 +120,7 @@ NatsCConnection::NatsCConnection(KinopioOptions options, StateCallback stateCall
       delayState_(nullptr) {}
 
 NatsCConnection::~NatsCConnection() {
-  close();
+  shutdown(ShutdownOptions{});
 }
 
 void NatsCConnection::start() {
@@ -144,11 +156,12 @@ void NatsCConnection::reconnect(std::chrono::milliseconds timeout) {
   waitForConnected(timeout);
 }
 
-void NatsCConnection::close() noexcept {
+void NatsCConnection::shutdown(const ShutdownOptions& options) noexcept {
   alive_.store(false);
 
   natsConnection* connection = nullptr;
   std::thread toJoin;
+  const auto shouldDrain = options.mode == ShutdownMode::graceful;
   {
     std::scoped_lock lock(mutex_);
     if (closed_) {
@@ -163,6 +176,10 @@ void NatsCConnection::close() noexcept {
   stateCv_.notify_all();
 
   if (connection != nullptr) {
+    if (shouldDrain) {
+      const auto drainTimeout = options.timeout.count() > 0 ? options.timeout.count() : 30000;
+      natsConnection_DrainTimeout(connection, drainTimeout);
+    }
     natsConnection_Close(connection);
     natsConnection_Destroy(connection);
   }
@@ -172,7 +189,7 @@ void NatsCConnection::close() noexcept {
   }
 
   if (delayState_ != nullptr) {
-    delete static_cast<struct DelayState*>(delayState_);
+    delete static_cast<ReconnectDelayState*>(delayState_);
     delayState_ = nullptr;
   }
 }
@@ -185,6 +202,25 @@ KinopioState NatsCConnection::state() const noexcept {
 bool NatsCConnection::isConnected() const noexcept {
   std::scoped_lock lock(mutex_);
   return state_ == KinopioState::connected;
+}
+
+ConnectionSnapshot NatsCConnection::snapshot() const noexcept {
+  natsConnection* connection = nullptr;
+  KinopioState state = KinopioState::disconnected;
+  {
+    std::scoped_lock lock(mutex_);
+    connection = connection_;
+    state = state_;
+  }
+  return buildSnapshot(connection, state);
+}
+
+ConnectionSnapshot NatsCConnection::probe(std::chrono::milliseconds timeout) {
+  auto* connection = connectionOrThrow();
+  throwOnStatus(
+      natsConnection_FlushTimeout(connection, timeout.count()),
+      "Failed to probe NATS connection");
+  return buildSnapshot(connection, KinopioState::connected);
 }
 
 void NatsCConnection::publish(std::string_view subject, std::span<const std::uint8_t> data) {
@@ -347,7 +383,9 @@ void NatsCConnection::runConnect() {
     }
 
     throwOnStatus(natsOptions_SetNoEcho(options, options_.noEcho), "Failed to configure noEcho");
-    throwOnStatus(natsOptions_SetNoRandomize(options, options_.noRandomize), "Failed to configure noRandomize");
+    throwOnStatus(
+        natsOptions_SetNoRandomize(options, options_.noRandomize.value()),
+        "Failed to configure noRandomize");
     throwOnStatus(natsOptions_SetTimeout(options, options_.timeout.count()), "Failed to configure timeout");
     throwOnStatus(
         natsOptions_SetPingInterval(options, options_.pingInterval.count()),
@@ -378,18 +416,17 @@ void NatsCConnection::runConnect() {
         natsOptions_SetErrorHandler(options, &NatsCConnection::onError, this),
         "Failed to configure error callback");
 
-    if (hasTlsScheme(options_.servers)) {
+    if (allServersUseTlsScheme(options_.servers)) {
+      // Explicit tls:// URLs expect the TLS handshake before the server INFO line.
+      throwOnStatus(
+          natsOptions_TLSHandshakeFirst(options),
+          "Failed to enable TLS handshake-first mode");
+    } else if (hasTlsScheme(options_.servers)) {
       throwOnStatus(natsOptions_SetSecure(options, true), "Failed to enable TLS");
     }
 
     if (options_.retryBackoffFactor > 0.0) {
-      struct DelayState {
-        std::chrono::milliseconds retryDelay;
-        std::chrono::milliseconds maxRetryDelay;
-        double backoffFactor;
-      };
-
-      auto* delayState = new DelayState{
+      auto* delayState = new ReconnectDelayState{
           options_.retryDelay,
           options_.maxRetryDelay,
           options_.retryBackoffFactor,
@@ -399,7 +436,7 @@ void NatsCConnection::runConnect() {
           natsOptions_SetCustomReconnectDelay(
               options,
               [](natsConnection*, int attempts, void* closure) -> int64_t {
-                auto* state = static_cast<DelayState*>(closure);
+                auto* state = static_cast<ReconnectDelayState*>(closure);
                 const auto factor = attempts <= 0 ? 1.0 : std::pow(state->backoffFactor, attempts - 1);
                 const auto delay = std::min(
                     static_cast<int64_t>(state->retryDelay.count() * factor),
@@ -466,6 +503,33 @@ void NatsCConnection::handleNativeState(KinopioState state, std::string message)
   if (callback) {
     callback(state);
   }
+}
+
+ConnectionSnapshot NatsCConnection::buildSnapshot(natsConnection* connection, KinopioState state) const noexcept {
+  ConnectionSnapshot snapshot;
+  snapshot.state = state;
+  snapshot.connected = state == KinopioState::connected;
+
+  if (connection == nullptr) {
+    return snapshot;
+  }
+
+  char buffer[1024] = {};
+  if (natsConnection_GetConnectedUrl(connection, buffer, sizeof(buffer)) == NATS_OK && buffer[0] != '\0') {
+    snapshot.connectedUrl = buffer;
+  }
+
+  std::fill(std::begin(buffer), std::end(buffer), '\0');
+  if (natsConnection_GetConnectedServerId(connection, buffer, sizeof(buffer)) == NATS_OK && buffer[0] != '\0') {
+    snapshot.serverId = buffer;
+  }
+
+  int64_t roundTripTime = 0;
+  if (natsConnection_GetRTT(connection, &roundTripTime) == NATS_OK) {
+    snapshot.roundTripTime = std::chrono::nanoseconds{roundTripTime};
+  }
+
+  return snapshot;
 }
 
 natsConnection* NatsCConnection::connectionOrThrow() const {

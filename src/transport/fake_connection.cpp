@@ -83,7 +83,8 @@ public:
     if (controller_) {
       std::scoped_lock lock(controller_->mutex_);
       controller_->connections_.push_back(weak_from_this());
-      switch (controller_->initialMode_) {
+      const auto profile = resolveServerProfileLocked();
+      switch (profile.initialMode) {
         case FakeController::InitialMode::connected:
           nextState = KinopioState::connected;
           break;
@@ -92,7 +93,7 @@ public:
           break;
         case FakeController::InitialMode::error:
           nextState = KinopioState::error;
-          errorMessage = "Fake transport initial error";
+          errorMessage = profile.errorMessage.empty() ? "Fake transport initial error" : profile.errorMessage;
           break;
       }
     }
@@ -122,7 +123,7 @@ public:
     waitForConnected(timeout);
   }
 
-  void close() noexcept override {
+  void shutdown(const ShutdownOptions&) noexcept override {
     std::vector<std::shared_ptr<FakeSubscriptionState>> subscriptions;
     {
       std::scoped_lock lock(mutex_);
@@ -149,6 +150,30 @@ public:
   [[nodiscard]] bool isConnected() const noexcept override {
     std::scoped_lock lock(mutex_);
     return state_ == KinopioState::connected;
+  }
+
+  [[nodiscard]] ConnectionSnapshot snapshot() const noexcept override {
+    ConnectionSnapshot snapshot;
+    const auto primaryServer = currentPrimaryServer();
+    std::scoped_lock lock(mutex_);
+    snapshot.state = state_;
+    snapshot.connected = state_ == KinopioState::connected;
+    if (primaryServer) {
+      snapshot.connectedUrl = *primaryServer;
+      snapshot.serverId = "fake:" + *primaryServer;
+      if (controller_) {
+        std::scoped_lock controllerLock(controller_->mutex_);
+        if (const auto it = controller_->serverProfiles_.find(*primaryServer); it != controller_->serverProfiles_.end()) {
+          snapshot.roundTripTime = it->second.roundTripTime;
+        }
+      }
+    }
+    return snapshot;
+  }
+
+  [[nodiscard]] ConnectionSnapshot probe(std::chrono::milliseconds) override {
+    ensureConnected();
+    return snapshot();
   }
 
   void publish(std::string_view subject, std::span<const std::uint8_t> data) override {
@@ -256,6 +281,32 @@ public:
   }
 
 private:
+  [[nodiscard]] std::optional<std::string> currentPrimaryServer() const {
+    std::scoped_lock lock(mutex_);
+    if (options_.servers.empty()) {
+      return std::nullopt;
+    }
+    return options_.servers.front();
+  }
+
+  [[nodiscard]] FakeController::ServerProfile resolveServerProfileLocked() const {
+    FakeController::ServerProfile profile;
+    profile.initialMode = controller_->initialMode_;
+    profile.errorMessage = "Fake transport initial error";
+
+    if (options_.servers.empty()) {
+      return profile;
+    }
+
+    if (const auto it = controller_->serverProfiles_.find(options_.servers.front()); it != controller_->serverProfiles_.end()) {
+      profile = it->second;
+      if (profile.errorMessage.empty()) {
+        profile.errorMessage = "Fake transport initial error";
+      }
+    }
+    return profile;
+  }
+
   void ensureConnected() const {
     std::scoped_lock lock(mutex_);
     if (closed_) {
@@ -343,6 +394,18 @@ void FakeController::setInitialMode(InitialMode mode) {
   initialMode_ = mode;
 }
 
+void FakeController::setServerInitialMode(std::string server, InitialMode mode, std::string errorMessage) {
+  std::scoped_lock lock(mutex_);
+  auto& profile = serverProfiles_[std::move(server)];
+  profile.initialMode = mode;
+  profile.errorMessage = std::move(errorMessage);
+}
+
+void FakeController::setServerRoundTripTime(std::string server, std::chrono::nanoseconds roundTripTime) {
+  std::scoped_lock lock(mutex_);
+  serverProfiles_[std::move(server)].roundTripTime = roundTripTime;
+}
+
 void FakeController::triggerConnected() {
   std::vector<std::shared_ptr<FakeConnection>> connections;
   {
@@ -404,6 +467,21 @@ void FakeController::triggerReconnect() {
   }
 }
 
+void FakeController::triggerGracefulClose() {
+  std::vector<std::shared_ptr<FakeConnection>> connections;
+  {
+    std::scoped_lock lock(mutex_);
+    for (const auto& weak : connections_) {
+      if (const auto connection = weak.lock()) {
+        connections.push_back(connection);
+      }
+    }
+  }
+  for (const auto& connection : connections) {
+    connection->shutdown(ShutdownOptions{ShutdownMode::graceful, std::chrono::milliseconds{0}});
+  }
+}
+
 void FakeController::setFailNextRequest(bool fail) {
   std::scoped_lock lock(mutex_);
   failNextRequest_ = fail;
@@ -422,6 +500,10 @@ std::shared_ptr<IConnection> FakeConnectionFactory::create(
     const KinopioOptions& options,
     StateCallback stateCallback,
     ErrorCallback errorCallback) {
+  {
+    std::scoped_lock lock(mutex_);
+    createdServerLists_.push_back(options.servers);
+  }
   return std::make_shared<FakeConnection>(
       options,
       controller_,
@@ -432,6 +514,16 @@ std::shared_ptr<IConnection> FakeConnectionFactory::create(
 
 std::shared_ptr<FakeController> FakeConnectionFactory::controller() const noexcept {
   return controller_;
+}
+
+std::vector<std::vector<std::string>> FakeConnectionFactory::createdServerLists() const {
+  std::scoped_lock lock(mutex_);
+  return createdServerLists_;
+}
+
+void FakeConnectionFactory::resetCreateLog() {
+  std::scoped_lock lock(mutex_);
+  createdServerLists_.clear();
 }
 
 }  // namespace kinopio::transport

@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <utility>
+#include <vector>
 
 #include "detail/hub_impl.hpp"
 
@@ -9,16 +10,16 @@ namespace kinopio::detail {
 
 struct VariableImpl::SubscriptionRegistration final {
   std::size_t id{0};
+  std::size_t hubRegistrationId{0};
   SubscribeOptions options;
   SubscriptionCallback callback;
-  std::shared_ptr<transport::ISubscription> transportSubscription;
   std::size_t delivered{0};
 };
 
 struct VariableImpl::ServiceRegistration final {
+  std::size_t hubRegistrationId{0};
   ServeOptions options;
   ServeHandler handler;
-  std::shared_ptr<transport::ISubscription> transportSubscription;
 };
 
 std::shared_ptr<VariableImpl> VariableImpl::create(
@@ -90,7 +91,7 @@ SubscriptionHandle VariableImpl::sub(SubscriptionCallback callback, const Subscr
   auto weakSelf = weak_from_this();
   std::weak_ptr<SubscriptionRegistration> weakRegistration = registration;
 
-  registration->transportSubscription = hub_->subscribe(
+  registration->hubRegistrationId = hub_->addLogicalSubscription(
       spec,
       [weakSelf, weakRegistration](ByteBuffer bytes, MessageMetadata metadata) {
         const auto self = weakSelf.lock();
@@ -117,6 +118,10 @@ SubscriptionHandle VariableImpl::sub(SubscriptionCallback callback, const Subscr
 
   {
     std::scoped_lock lock(mutex_);
+    if (disposed_) {
+      hub_->removeLogicalSubscription(registration->hubRegistrationId);
+      throw DisposedError("Variable has been disposed");
+    }
     subscriptions_.emplace(registration->id, registration);
   }
 
@@ -144,7 +149,7 @@ ServiceHandle VariableImpl::serve(ServeHandler handler, const ServeOptions& opti
   auto weakSelf = weak_from_this();
   std::weak_ptr<ServiceRegistration> weakRegistration = registration;
 
-  registration->transportSubscription = hub_->subscribe(
+  registration->hubRegistrationId = hub_->addLogicalSubscription(
       spec,
       [weakSelf, weakRegistration](ByteBuffer bytes, MessageMetadata metadata) {
         const auto self = weakSelf.lock();
@@ -179,7 +184,7 @@ ServiceHandle VariableImpl::serve(ServeHandler handler, const ServeOptions& opti
   {
     std::scoped_lock lock(mutex_);
     if (disposed_) {
-      registration->transportSubscription->unsubscribe();
+      hub_->removeLogicalSubscription(registration->hubRegistrationId);
       throw DisposedError("Variable has been disposed");
     }
     service_ = registration;
@@ -193,9 +198,7 @@ ServiceHandle VariableImpl::serve(ServeHandler handler, const ServeOptions& opti
 }
 
 void VariableImpl::dispose() noexcept {
-  std::shared_ptr<transport::ISubscription> valueTracker;
-  std::vector<std::shared_ptr<transport::ISubscription>> subscriptions;
-  std::shared_ptr<transport::ISubscription> service;
+  std::vector<std::size_t> registrationIds;
 
   {
     std::scoped_lock lock(mutex_);
@@ -203,56 +206,41 @@ void VariableImpl::dispose() noexcept {
       return;
     }
     disposed_ = true;
-    stateListener_.cancel();
-    valueTracker = std::move(valueTracker_);
+
+    if (valueTrackerRegistrationId_) {
+      registrationIds.push_back(*valueTrackerRegistrationId_);
+      valueTrackerRegistrationId_.reset();
+    }
     for (auto& [_, registration] : subscriptions_) {
-      subscriptions.push_back(std::move(registration->transportSubscription));
+      registrationIds.push_back(registration->hubRegistrationId);
     }
     subscriptions_.clear();
     if (service_) {
-      service = std::move(service_->transportSubscription);
+      registrationIds.push_back(service_->hubRegistrationId);
       service_.reset();
     }
+
     latestValue_.reset();
     lastPublished_.clear();
   }
 
-  if (valueTracker) {
-    valueTracker->unsubscribe();
-  }
-  for (const auto& subscription : subscriptions) {
-    if (subscription) {
-      subscription->unsubscribe();
-    }
-  }
-  if (service) {
-    service->unsubscribe();
+  for (const auto id : registrationIds) {
+    hub_->removeLogicalSubscription(id);
   }
 }
 
 void VariableImpl::startValueTracking() {
-  auto weakSelf = weak_from_this();
   {
     std::scoped_lock lock(mutex_);
-    if (!stateListener_) {
-      stateListener_ = hub_->onStateChange([weakSelf](KinopioState state) {
-        if (state != KinopioState::connected) {
-          return;
-        }
-        if (const auto self = weakSelf.lock()) {
-          self->startValueTracking();
-        }
-      });
-    }
-    if (disposed_ || valueTracker_) {
+    if (disposed_ || valueTrackerRegistrationId_) {
       return;
     }
   }
 
   try {
-    transport::SubscriptionSpec spec{subject_, "", std::nullopt};
-    auto subscription = hub_->subscribe(
-        spec,
+    auto weakSelf = weak_from_this();
+    const auto registrationId = hub_->addLogicalSubscription(
+        transport::SubscriptionSpec{subject_, "", std::nullopt},
         [weakSelf](ByteBuffer bytes, MessageMetadata) {
           if (const auto self = weakSelf.lock()) {
             try {
@@ -264,45 +252,48 @@ void VariableImpl::startValueTracking() {
         });
 
     std::scoped_lock lock(mutex_);
-    if (!disposed_ && !valueTracker_) {
-      valueTracker_ = std::move(subscription);
+    if (disposed_) {
+      hub_->removeLogicalSubscription(registrationId);
+      return;
     }
+    if (!valueTrackerRegistrationId_) {
+      valueTrackerRegistrationId_ = registrationId;
+      return;
+    }
+
+    hub_->removeLogicalSubscription(registrationId);
   } catch (...) {
     std::cerr << "ERROR: Value tracking failed" << std::endl;
   }
 }
 
 void VariableImpl::removeSubscription(std::size_t id) noexcept {
-  std::shared_ptr<transport::ISubscription> subscription;
+  std::size_t hubRegistrationId = 0;
   {
     std::scoped_lock lock(mutex_);
     const auto it = subscriptions_.find(id);
     if (it == subscriptions_.end()) {
       return;
     }
-    subscription = std::move(it->second->transportSubscription);
+    hubRegistrationId = it->second->hubRegistrationId;
     subscriptions_.erase(it);
   }
 
-  if (subscription) {
-    subscription->unsubscribe();
-  }
+  hub_->removeLogicalSubscription(hubRegistrationId);
 }
 
 void VariableImpl::removeService() noexcept {
-  std::shared_ptr<transport::ISubscription> service;
+  std::size_t hubRegistrationId = 0;
   {
     std::scoped_lock lock(mutex_);
     if (!service_) {
       return;
     }
-    service = std::move(service_->transportSubscription);
+    hubRegistrationId = service_->hubRegistrationId;
     service_.reset();
   }
 
-  if (service) {
-    service->unsubscribe();
-  }
+  hub_->removeLogicalSubscription(hubRegistrationId);
 }
 
 bool VariableImpl::isDuplicateLocked(const ByteBuffer& bytes) const {

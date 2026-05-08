@@ -5,7 +5,7 @@
 #include <string>
 #include <thread>
 
-#include <nats.h>
+#include <nats/nats.h>
 
 #include "transport/i_connection.hpp"
 
@@ -19,10 +19,12 @@ public:
   void start() override;
   void waitForConnected(std::chrono::milliseconds timeout) override;
   void reconnect(std::chrono::milliseconds timeout) override;
-  void close() noexcept override;
+  void shutdown(const ShutdownOptions& options) noexcept override;
 
   [[nodiscard]] KinopioState state() const noexcept override;
   [[nodiscard]] bool isConnected() const noexcept override;
+  [[nodiscard]] ConnectionSnapshot snapshot() const noexcept override;
+  [[nodiscard]] ConnectionSnapshot probe(std::chrono::milliseconds timeout) override;
 
   void publish(std::string_view subject, std::span<const std::uint8_t> data) override;
   [[nodiscard]] ByteBuffer request(
@@ -46,6 +48,7 @@ private:
   void runConnect();
   void handleNativeState(KinopioState state, std::string message = {});
   [[nodiscard]] natsConnection* connectionOrThrow() const;
+  [[nodiscard]] ConnectionSnapshot buildSnapshot(natsConnection* connection, KinopioState state) const noexcept;
   static void throwOnStatus(natsStatus status, const std::string& context);
 
   mutable std::mutex mutex_;

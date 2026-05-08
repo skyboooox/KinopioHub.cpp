@@ -23,6 +23,12 @@ enum class KinopioState {
   error,
 };
 
+enum class ServerSelectionMode {
+  ordered,
+  random,
+  latency,
+};
+
 class Payload final : public std::variant<std::nullptr_t, nlohmann::json, std::string, std::vector<std::uint8_t>> {
 public:
   using Base = std::variant<std::nullptr_t, nlohmann::json, std::string, std::vector<std::uint8_t>>;
@@ -53,10 +59,30 @@ struct MessageMetadata final {
 };
 
 struct KinopioOptions final {
+  struct LegacyNoRandomizeOption final {
+    constexpr LegacyNoRandomizeOption() = default;
+    constexpr LegacyNoRandomizeOption(bool value) noexcept : value_(value), configured_(true) {}
+
+    constexpr LegacyNoRandomizeOption& operator=(bool value) noexcept {
+      value_ = value;
+      configured_ = true;
+      return *this;
+    }
+
+    [[nodiscard]] constexpr bool value() const noexcept { return value_; }
+    [[nodiscard]] constexpr bool configured() const noexcept { return configured_; }
+    constexpr explicit operator bool() const noexcept { return value_; }
+
+  private:
+    bool value_{false};
+    bool configured_{false};
+  };
+
   bool debug{false};
   std::vector<std::string> servers{"nats://demo.nats.io:4222"};
   bool noEcho{false};
-  bool noRandomize{true};
+  LegacyNoRandomizeOption noRandomize{};
+  std::optional<ServerSelectionMode> serverSelectionMode;
   int maxReconnectAttempts{-1};
   bool waitOnFirstConnect{true};
   std::chrono::milliseconds reconnectTimeout{5000};
