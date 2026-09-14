@@ -37,7 +37,7 @@ struct MeshManager {
   }
   ~MeshManager() { close(); }
   Json envelope(Json extra) {
-    Json p = {{"protocol", 1}, {"domain", config["domain"]}};
+    Json p = {{"protocol", PROTOCOL}, {"domain", config["domain"]}};
     p.update(extra);
     return mesh_sign(p, config["key"]);
   }

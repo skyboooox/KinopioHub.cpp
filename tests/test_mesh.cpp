@@ -29,10 +29,10 @@ int main() {
   assert(mesh_config({{"mesh", {{"heartbeatMs", 500}}}})["cacheKey"] !=
          c["cacheKey"]);
   auto fixture = Json::parse(
-      R"({"protocol":1,"domain":"69832bf6b8fce738fc7ac919469bd16a58d6bad519f951cd48b6262cf8388421","kind":"fixture","load":0.000001,"value":1e21,"negative":0})");
+      R"({"protocol":4,"domain":"69832bf6b8fce738fc7ac919469bd16a58d6bad519f951cd48b6262cf8388421","kind":"fixture","load":0.000001,"value":1e21,"negative":0})");
   auto signed_message = mesh_sign(fixture, c["key"]);
   assert(signed_message["signature"] ==
-         "9e887fa48e900d800ea1c5eead46cfceddc6b748733917cceeafda27be535d08");
+         "77e9270d9c5c6120e84b89be1106303d7357fd3059b5c1da46494ad6f627b9a0");
   assert(mesh_verify(signed_message, c) == fixture);
   signed_message["payload"]["kind"] = "tampered";
   assert(mesh_verify(signed_message, c).is_null());

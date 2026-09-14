@@ -271,7 +271,7 @@ Json mesh_verify(const Json &m, const Json &c) {
     auto p = m.at("payload");
     auto s = m.at("signature").get<std::string>();
     if (!p.is_object() || p.at("domain") != c.at("domain") ||
-        !p.at("protocol").is_number_integer() || p.at("protocol") != 1 ||
+        !p.at("protocol").is_number_integer() || p.at("protocol") != PROTOCOL ||
         s.size() != 64)
       return nullptr;
     auto expected = mesh_sign(p, c.at("key"))["signature"].get<std::string>();

@@ -5,8 +5,8 @@
 #include <thread>
 using namespace kinopio;
 int main() {
-  Hub hub({{"mesh", false}, {"servers", Json::array()}, {"peerTimeout", 10}});
-  auto v = hub.scope("devices").var("battery");
+  Hub hub("demo", {{"mesh", false}, {"servers", Json::array()}, {"peerTimeout", 10}});
+  auto v = hub.var("devices/battery");
   assert(!v.value());
   v.set(nullptr);
   assert(v.value() && v.value()->is_null());
@@ -41,15 +41,15 @@ int main() {
   }
   assert(failed);
   stop();
-  Hub other({{"mesh", false}, {"servers", Json::array()}});
-  auto x = other.scope("s").var("x");
+  Hub other("demo", {{"mesh", false}, {"servers", Json::array()}});
+  auto x = other.var("s/x");
   x.set(1);
   auto cancel = x.watch([&](auto, auto) { other.close(); });
   assert(other.status()["connection"] == "closed");
   cancel();
 
-  Hub recursive({{"mesh", false}, {"servers", Json::array()}});
-  auto r = recursive.scope("s").var("r");
+  Hub recursive("demo", {{"mesh", false}, {"servers", Json::array()}});
+  auto r = recursive.var("s/r");
   r.set(0);
   Stop self_stop;
   self_stop = r.watch([&](auto value, auto) {
@@ -64,16 +64,15 @@ int main() {
   std::optional<Variable> retained;
   Stop retained_stop;
   {
-    Hub owner({{"mesh", false}, {"servers", Json::array()}});
-    retained = owner.scope("s").var("v");
+    Hub owner("demo", {{"mesh", false}, {"servers", Json::array()}});
+    retained = owner.var("s/v");
     retained->set(3);
     retained_stop = retained->watch([](auto, auto) {});
   }
   assert(!retained->value());
   retained_stop();
-  Hub worker_close(
-      {{"mesh", false}, {"servers", Json::array()}, {"peerTimeout", 10}});
-  auto w = worker_close.scope("s").var("w");
+  Hub worker_close("demo", {{"mesh", false}, {"servers", Json::array()}, {"peerTimeout", 10}});
+  auto w = worker_close.var("s/w");
   auto worker_stop = w.watch([&](auto, auto) { worker_close.close(); });
   for (int i = 0; i < 100 && worker_close.status()["connection"] != "closed";
        i++)
@@ -87,7 +86,7 @@ int main() {
         Json{{"timeout", 0}}}) {
     bool rejected = false;
     try {
-      Hub invalid(bad);
+      Hub invalid("demo", bad);
     } catch (...) {
       rejected = true;
     }
@@ -96,7 +95,7 @@ int main() {
   for (auto server : {"ws://localhost:8080", "wss://localhost:443"}) {
     bool unsupported = false;
     try {
-      Hub invalid({{"servers", server}, {"mesh", false}});
+      Hub invalid("demo", {{"servers", server}, {"mesh", false}});
     } catch (const Error &e) {
       unsupported = e.code == "UNSUPPORTED_TRANSPORT";
     }

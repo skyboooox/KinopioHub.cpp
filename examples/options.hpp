@@ -6,8 +6,8 @@
 #include <sstream>
 #include <thread>
 
-inline kinopio::Json example_options(const char* name) {
-    auto options = kinopio::Json{{"name", name}};
+inline kinopio::Json example_options() {
+    auto options = kinopio::Json::object();
     for (const auto* key : {"KINOPIO_EXAMPLE_SERVERS", "KINOPIO_LEAF_SERVERS"}) {
         if (const auto* value = std::getenv(key)) {
             auto urls = kinopio::Json::array();

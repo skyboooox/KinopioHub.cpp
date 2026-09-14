@@ -52,31 +52,29 @@ int main() {
                           {{"counter", "1"}, {"writer", "z"}}) < 0);
   rejects([] { valid_value(Json(std::numeric_limits<double>::quiet_NaN())); });
   rejects([] { valid_value(Json(std::numeric_limits<double>::infinity())); });
-  auto deleted = record_of({{"scope", "s"},
-                            {"name", "n"},
+  auto deleted = record_of({{"name", "s/n"},
                             {"version", highest},
                             {"deleted", true},
                             {"value", 7}});
   assert(!deleted.contains("value"));
   rejects([] {
-    record_of({{"scope", "s"},
-               {"name", "n"},
+    record_of({{"name", "s/n"},
                {"version", {{"counter", "1"}, {"writer", "a"}}},
                {"deleted", "yes"}});
   });
-  auto report = status_of({{"instanceId", "id"},
+  auto report = status_of({{"instanceId", "id"}, {"namespace", "demo"},
                            {"server", nullptr},
                            {"rttMs", nullptr},
                            {"extra", "drop"}},
-                          "id");
+                          "id", "demo");
   assert(!report.contains("extra") && report["server"].is_null());
   rejects([] {
-    status_of({{"instanceId", "id"}, {"connection", "broken"}}, "id");
+    status_of({{"instanceId", "id"}, {"namespace", "demo"}, {"connection", "broken"}}, "id", "demo");
   });
   rejects(
-      [] { status_of({{"instanceId", "id"}, {"health", "broken"}}, "id"); });
+      [] { status_of({{"instanceId", "id"}, {"namespace", "demo"}, {"health", "broken"}}, "id", "demo"); });
   rejects(
-      [] { status_of({{"instanceId", "id"}, {"pendingBytes", -1}}, "id"); });
+      [] { status_of({{"instanceId", "id"}, {"namespace", "demo"}, {"pendingBytes", -1}}, "id", "demo"); });
 
   auto sanitized = safe_error(
       Error("TIMEOUT", "TLS handshake timed out at tls://private:4222 secret"),

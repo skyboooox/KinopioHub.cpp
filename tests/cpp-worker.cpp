@@ -11,7 +11,10 @@ int main(int argc, char **argv) {
     return 0;
   }
   try {
-    Hub hub(argc > 1 ? Json::parse(argv[1]) : Json::object());
+    auto options = argc > 1 ? Json::parse(argv[1]) : Json::object();
+    auto ns = options.contains("namespace") ? options.at("namespace").get<std::string>() : kinopio::detail::uuid();
+    options.erase("namespace");
+    Hub hub(ns, options);
     std::string line;
     while (std::getline(std::cin, line)) {
       Json req, out;
@@ -35,8 +38,7 @@ int main(int argc, char **argv) {
           hub.close();
           out["result"] = nullptr;
         } else {
-          auto v = hub.scope(req.value("scope", "devices"))
-                       .var(req.value("name", "battery"));
+          auto v = hub.var(req.value("name", "battery"));
           if (op == "set") {
             v.set(req.at("value"));
             hub.flush(10000);

@@ -1,25 +1,31 @@
 #pragma once
 #include "mesh.hpp"
+#include "messaging.hpp"
 #include "protocol.hpp"
 #include "transport.hpp"
 #include <condition_variable>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 namespace kinopio::detail {
 struct State : std::enable_shared_from_this<State> {
   mutable std::mutex mutex;
   std::recursive_mutex dispatch;
-  std::mutex io;
+  std::timed_mutex io;
+  std::mutex worker_join;
   std::mutex writes;
   std::condition_variable cv;
   std::thread worker;
+  const std::string namespace_name;
   Json options, records = Json::object(), pending = Json::object(),
                 reports = Json::object();
   std::string writer = uuid(), instance = uuid(), clock = "0", base,
               connection = "starting", url, reason;
   Json current_error = nullptr, last_error = nullptr;
   std::shared_ptr<Transport> transport;
+  std::shared_ptr<Messaging> messaging;
+  bool draining = false;
   std::shared_ptr<MeshHandle> mesh;
   bool closed = false, discovered = false, ever = false;
   size_t memory = 0, next_listener = 1;
@@ -36,11 +42,11 @@ struct State : std::enable_shared_from_this<State> {
     std::function<void()> callback;
   };
   std::map<size_t, Listener> listeners;
-  explicit State(Json);
+  State(std::string, Json);
   ~State();
   void start();
   void run();
-  void close();
+  void close(bool wait = true);
   void open() const;
   Json status() const;
   Json meta(const std::string &) const;
@@ -50,7 +56,7 @@ struct State : std::enable_shared_from_this<State> {
   void notify(const std::string &key = "*");
   void error(const std::exception &);
   void commit(const Json &, bool);
-  void write(const std::string &, const std::string &, const Json &, bool);
+  void write(const std::string &, const Json &, bool);
   void wait_connected(int);
   void flush(int, bool all = true);
   void publish(const std::shared_ptr<Transport> &, const std::string &,

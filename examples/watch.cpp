@@ -2,8 +2,8 @@
 #include <iostream>
 
 int main() {
-    kinopio::Hub hub(example_options("watch"));
-    auto battery = hub.scope("devices").var("battery");
+    kinopio::Hub hub("demo", example_options());
+    auto battery = hub.var("battery");
     auto stop = battery.watch([](auto value, auto) {
         std::cout << "Battery: " << (value ? value->dump() : "unset") << std::endl;
     });

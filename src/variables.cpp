@@ -24,7 +24,7 @@ std::optional<Json> State::value(const std::string &k) const {
   return std::nullopt;
 }
 void State::commit(const Json &r, bool local) {
-  std::string k = token(r["scope"]) + "." + token(r["name"]);
+  std::string k = token(r["name"]);
   std::lock_guard l(mutex);
   open();
   auto previous = records.contains(k) ? records[k] : Json(nullptr);
@@ -54,15 +54,18 @@ void State::commit(const Json &r, bool local) {
            compare_versions(r["version"], pending[k]) > 0)
     pending.erase(k);
 }
-void State::write(const std::string &s, const std::string &n, const Json &v,
+void State::write(const std::string &n, const Json &v,
                   bool deleted) {
   std::unique_lock write_lock(writes);
   Json r;
   {
     std::lock_guard l(mutex);
     open();
-    r = {{"scope", s},
-         {"name", n},
+    {
+      std::lock_guard phase_lock(messaging->mutex);
+      if (draining || messaging->phase == "draining") throw Error("DRAINING", "Hub is draining");
+    }
+    r = {{"name", n},
          {"version", {{"counter", increment(clock)}, {"writer", writer}}},
          {"deleted", deleted}};
     if (!deleted)
@@ -73,7 +76,7 @@ void State::write(const std::string &s, const std::string &n, const Json &v,
   try {
     commit(record_of(r), true);
     write_lock.unlock();
-    notify(token(s) + "." + token(n));
+    notify(token(n));
   } catch (const std::exception &e) {
     if (write_lock.owns_lock())
       write_lock.unlock();
@@ -83,35 +86,33 @@ void State::write(const std::string &s, const std::string &n, const Json &v,
 }
 } // namespace kinopio::detail
 namespace kinopio {
-Scope::Scope(std::shared_ptr<detail::State> s, std::string n)
-    : state_(std::move(s)), name_(std::move(n)) {}
-Variable Scope::var(const std::string &n) const {
-  std::string k = detail::token(name_) + "." + detail::token(n);
+Variable Hub::var(const std::string &n) const {
+  std::string k = detail::token(n);
   std::lock_guard l(state_->mutex);
   state_->open();
   if (!state_->references.contains(k) &&
       state_->references.size() >= size_t(state_->option("maxVariables")))
     throw Error("MEMORY_FULL", "Variable reference capacity reached");
   state_->references.insert(k);
-  return Variable(state_, name_, n);
+  return Variable(state_, n);
 }
-Variable::Variable(std::shared_ptr<detail::State> s, std::string scope,
-                   std::string name)
-    : state_(std::move(s)), scope_(std::move(scope)), name_(std::move(name)) {}
+Variable::Variable(std::shared_ptr<detail::State> s, std::string name)
+    : state_(std::move(s)), name_(std::move(name)) {}
 void Variable::set(const Json &v) const {
-  state_->write(scope_, name_, v, false);
+  state_->write(name_, v, false);
 }
-void Variable::erase() const { state_->write(scope_, name_, nullptr, true); }
+void Variable::erase() const { state_->write(name_, nullptr, true); }
 std::optional<Json> Variable::value() const {
-  return state_->value(detail::token(scope_) + "." + detail::token(name_));
+  return state_->value(detail::token(name_));
 }
 Json Variable::meta() const {
-  return state_->meta(detail::token(scope_) + "." + detail::token(name_));
+  return state_->meta(detail::token(name_));
 }
 Variable &Variable::ready(int t) {
+  detail::check_message_wait();
   std::unique_lock l(state_->mutex);
   state_->open();
-  auto k = detail::token(scope_) + "." + detail::token(name_);
+  auto k = detail::token(name_);
   if (!state_->cv.wait_for(
           l, std::chrono::milliseconds(t ? t : state_->option("timeout")), [&] {
             return state_->closed || state_->discovered ||
@@ -127,8 +128,7 @@ Stop Variable::watch(std::function<void(std::optional<Json>, Json)> cb) const {
   auto guard = std::make_shared<std::mutex>();
   return state_->watch(
       [v, cb, last, guard] {
-        auto [value, m] = v.state_->snapshot(detail::token(v.scope_) + "." +
-                                             detail::token(v.name_));
+        auto [value, m] = v.state_->snapshot(detail::token(v.name_));
         auto signature = detail::json_stringify(m);
         bool changed = false;
         {
@@ -141,6 +141,6 @@ Stop Variable::watch(std::function<void(std::optional<Json>, Json)> cb) const {
         if (changed)
           cb(value, m);
       },
-      detail::token(scope_) + "." + detail::token(name_));
+      detail::token(name_));
 }
 } // namespace kinopio

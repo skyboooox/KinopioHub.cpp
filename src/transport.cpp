@@ -18,8 +18,13 @@ namespace {
 void check(natsStatus status) {
   if (status != NATS_OK) {
     const char *detail = nats_GetLastError(nullptr);
-    throw std::runtime_error(detail && *detail ? detail
-                                               : natsStatus_GetText(status));
+    std::string message = detail && *detail ? detail : natsStatus_GetText(status);
+    const char *code = status == NATS_TIMEOUT ? "TIMEOUT"
+      : status == NATS_NOT_PERMITTED || status == NATS_CONNECTION_AUTH_FAILED ? "PERMISSION_DENIED"
+      : status == NATS_MAX_PAYLOAD ? "MESSAGE_TOO_LARGE"
+      : status == NATS_INSUFFICIENT_BUFFER || status == NATS_SLOW_CONSUMER ? "BUFFER_OVERFLOW"
+      : status == NATS_CONNECTION_CLOSED || status == NATS_CONNECTION_DISCONNECTED ? "DISCONNECTED" : "SDK_ERROR";
+    throw Error(code, message);
   }
 }
 struct Delivery {
@@ -29,6 +34,7 @@ struct Delivery {
   std::size_t bytes = 0;
   bool closed = false;
   std::string error;
+  std::function<void(Message)> callback;
 };
 // The opaque callback token never points to application memory. Removing its
 // registry entry makes late library callbacks harmless; callbacks already in
@@ -50,7 +56,7 @@ void receive(natsConnection *connection, natsSubscription *, natsMsg *raw,
              void *opaque) noexcept {
   std::unique_ptr<natsMsg, decltype(&natsMsg_Destroy)> message(raw,
                                                                natsMsg_Destroy);
-  if (!raw || natsMsg_IsNoResponders(raw))
+  if (!raw)
     return;
   try {
     std::shared_ptr<Delivery> state;
@@ -62,9 +68,31 @@ void receive(natsConnection *connection, natsSubscription *, natsMsg *raw,
       state = found->second;
     }
     const char *reply = natsMsg_GetReply(raw);
-    Message value{
-        natsMsg_GetSubject(raw), reply ? reply : "",
-        std::string(natsMsg_GetData(raw), natsMsg_GetDataLength(raw))};
+    Message value;
+    value.subject=natsMsg_GetSubject(raw); value.reply=reply?reply:"";
+    value.data=std::string(natsMsg_GetData(raw), natsMsg_GetDataLength(raw));
+    value.no_responders=natsMsg_IsNoResponders(raw);
+    if (state->callback) {
+      try {
+      value.no_responders = natsMsg_IsNoResponders(raw);
+      const char **keys = nullptr;
+      int count = 0;
+      if (natsMsgHeader_Keys(raw, &keys, &count) == NATS_OK) {
+        std::unique_ptr<const char *, decltype(&free)> key_owner(keys, free);
+        for (int i = 0; i < count; ++i) {
+          const char **values = nullptr;
+          int n = 0;
+          if (natsMsgHeader_Values(raw, keys[i], &values, &n) == NATS_OK) {
+            std::unique_ptr<const char *, decltype(&free)> value_owner(values, free);
+            for (int j = 0; j < n; ++j) value.headers.add(keys[i], values[j]);
+          }
+        }
+      }
+      } catch(const Error &e) { value.error = e.code; }
+      state->callback(std::move(value));
+      return;
+    }
+    if (value.no_responders) return;
     bool overflow = false;
     {
       std::lock_guard lock(state->mutex);
@@ -87,8 +115,9 @@ void receive(natsConnection *connection, natsSubscription *, natsMsg *raw,
     natsConnection_Close(connection);
   }
 }
-void async_error(natsConnection *connection, natsSubscription *, natsStatus,
+void async_error(natsConnection *connection, natsSubscription *, natsStatus status,
                  void *) {
+  if (status == NATS_SLOW_CONSUMER) return;
   // SDK reconnection and convergence are managed above this adapter.
   natsConnection_Close(connection);
 }
@@ -96,6 +125,7 @@ void async_error(natsConnection *connection, natsSubscription *, natsStatus,
 struct Transport::Impl {
   mutable std::recursive_mutex mutex;
   natsConnection *connection = nullptr;
+  std::shared_ptr<natsConnection> connection_owner;
   std::shared_ptr<Delivery> delivery = std::make_shared<Delivery>();
   struct Subscription {
     natsSubscription *handle;
@@ -114,7 +144,7 @@ struct Transport::Impl {
   void healthy() const {
     auto message = connection_error();
     if (!message.empty())
-      throw std::runtime_error(message);
+      throw Error(message.find("Permission") != std::string::npos || message.find("permission") != std::string::npos ? "PERMISSION_DENIED" : "DISCONNECTED", message);
     if (!connection || natsConnection_IsClosed(connection))
       throw std::runtime_error("Transport disconnected");
   }
@@ -135,9 +165,14 @@ void Transport::close() {
   impl_->subscriptions.clear();
   if (impl_->connection) {
     impl_->last_error = impl_->connection_error();
+    // Public Close adds a 500 ms PONG wait while CONNECTED. Start the native
+    // nonblocking drain transition, then force close immediately; the SDK's
+    // explicit flush/drain has already supplied any requested delivery wait.
+    (void) natsConnection_DrainTimeout(impl_->connection, 1);
     natsConnection_Close(impl_->connection);
-    natsConnection_Destroy(impl_->connection);
+    if (!impl_->connection_owner) natsConnection_Destroy(impl_->connection);
     impl_->connection = nullptr;
+    impl_->connection_owner.reset();
   }
 }
 void Transport::connect(const std::string &url, const Json &options,
@@ -165,8 +200,7 @@ void Transport::connect(const std::string &url, const Json &options,
   check(natsOptions_SetMaxPendingMsgs(raw, 8192));
   check(natsOptions_SetMaxPendingBytes(raw, 16 * 1024 * 1024));
   check(natsOptions_SetErrorHandler(raw, async_error, nullptr));
-  if (options.contains("name"))
-    check(natsOptions_SetName(raw, options["name"].get<std::string>().c_str()));
+  check(natsOptions_SetName(raw, "KinopioHub/cpp"));
   if (options.contains("token"))
     check(
         natsOptions_SetToken(raw, options["token"].get<std::string>().c_str()));
@@ -192,6 +226,7 @@ void Transport::connect(const std::string &url, const Json &options,
           tls["keyFile"].get<std::string>().c_str()));
   }
   auto result = natsConnection_Connect(&impl_->connection, raw);
+  if (impl_->connection) impl_->connection_owner = std::shared_ptr<natsConnection>(impl_->connection, natsConnection_Destroy);
   if (result != NATS_OK) {
     const char *message = nats_GetLastError(nullptr);
     impl_->last_error = message ? message : natsStatus_GetText(result);
@@ -240,10 +275,73 @@ void Transport::publish(const std::string &subject, const std::string &data,
                                         reply.c_str(), data.data(),
                                         static_cast<int>(data.size())));
 }
-void Transport::flush(int timeout) {
+void Transport::message_subscribe(const std::string &id, const std::string &subject,
+                                   const std::string &queue, std::function<void(Message)> callback, int max_messages, int max_bytes) {
   std::lock_guard lock(impl_->mutex);
   impl_->healthy();
-  check(natsConnection_FlushTimeout(impl_->connection, timeout));
+  auto delivery = std::make_shared<Delivery>();
+  delivery->callback = std::move(callback);
+  auto token = register_delivery(delivery);
+  natsSubscription *sub = nullptr;
+  auto result = queue.empty()
+      ? natsConnection_Subscribe(&sub, impl_->connection, subject.c_str(), receive, reinterpret_cast<void *>(token))
+      : natsConnection_QueueSubscribe(&sub, impl_->connection, subject.c_str(), queue.c_str(), receive, reinterpret_cast<void *>(token));
+  if (result != NATS_OK) { unregister_delivery(token); check(result); }
+  // Reserve this native slot separately from the bounded SDK dispatch queue.
+  result = natsSubscription_SetPendingLimits(sub, max_messages, max_bytes);
+  if (result != NATS_OK) { unregister_delivery(token); natsSubscription_Destroy(sub); check(result); }
+  impl_->subscriptions.emplace(id, Impl::Subscription{sub, token});
+}
+void Transport::message_unsubscribe(const std::string &id) { unsubscribe(id); }
+void Transport::message_drain(const std::string &id, int timeout_ms) {
+  std::lock_guard lock(impl_->mutex);
+  auto i=impl_->subscriptions.find(id);
+  if(i!=impl_->subscriptions.end()) check(natsSubscription_DrainTimeout(i->second.handle, timeout_ms));
+}
+bool Transport::message_drained(const std::string &id) const {
+  std::lock_guard lock(impl_->mutex);
+  auto i=impl_->subscriptions.find(id);
+  return i==impl_->subscriptions.end() || natsSubscription_DrainCompletionStatus(i->second.handle)!=NATS_ILLEGAL_STATE;
+}
+long long Transport::message_dropped(const std::string &id) const {
+  std::lock_guard lock(impl_->mutex);
+  auto i = impl_->subscriptions.find(id);
+  int64_t dropped = 0;
+  if (i != impl_->subscriptions.end()) natsSubscription_GetDropped(i->second.handle, &dropped);
+  return dropped;
+}
+void Transport::message_publish(const std::string &subject, const std::string &data,
+                                const std::string &reply, const Headers &headers) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->healthy();
+  if (data.size() + headers.bytes() > static_cast<size_t>(impl_->payload))
+    throw Error("MESSAGE_TOO_LARGE", "Broker payload limit exceeded");
+  if (natsConnection_Buffered(impl_->connection) + data.size() + headers.bytes() + subject.size() + reply.size() > 1048576)
+    throw Error("BUFFER_OVERFLOW", "Outbound transport budget exceeded");
+  natsMsg *raw = nullptr;
+  check(natsMsg_Create(&raw, subject.c_str(), reply.empty() ? nullptr : reply.c_str(), data.data(), static_cast<int>(data.size())));
+  std::unique_ptr<natsMsg, decltype(&natsMsg_Destroy)> message(raw, natsMsg_Destroy);
+  for (const auto &[key, value] : headers.entries()) {
+    auto canonical = key; for (auto &c : canonical) if (c >= 'A' && c <= 'Z') c += 'a'-'A';
+    const auto first = value.find_first_not_of(' ');
+    const auto last = value.find_last_not_of(' ');
+    const auto wire_value = first == std::string::npos ? std::string() : value.substr(first, last-first+1);
+    check(natsMsgHeader_Add(raw, canonical.c_str(), wire_value.c_str()));
+  }
+  check(natsConnection_PublishMsg(impl_->connection, raw));
+}
+void Transport::flush(int timeout) {
+  std::shared_ptr<natsConnection> connection;
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->healthy();
+    connection=impl_->connection_owner;
+  }
+  // Retain the native handle without monopolizing the adapter mutex while
+  // waiting for PONG. Close and request deadlines must remain independent.
+  check(natsConnection_FlushTimeout(connection.get(), timeout));
+  std::lock_guard lock(impl_->mutex);
+  if(connection.get()!=impl_->connection) throw Error("DISCONNECTED", "Connection changed during flush");
   impl_->healthy();
 }
 std::optional<Message> Transport::next(int timeout) {

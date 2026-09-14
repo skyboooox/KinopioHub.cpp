@@ -72,7 +72,7 @@ static std::u16string unicode(const std::string &s) {
 std::string token(const std::string &s) {
   if (s.empty() || s.size() > 128)
     throw Error("INVALID_NAME", "Name must be 1–128 UTF-8 bytes");
-  unicode(s);
+  try { unicode(s); } catch (const Error &) { throw Error("INVALID_NAME", "Invalid UTF-8 name"); }
   std::string out;
   for (unsigned char c : s) {
     if (c < 32 || c == 127)
@@ -82,7 +82,7 @@ std::string token(const std::string &s) {
   }
   return out;
 }
-std::string prefix(const std::string &s) { return "kh.v3." + token(s); }
+std::string prefix(const std::string &s) { return "_sys.v4." + token(s); }
 static std::string number(double d) {
   if (!std::isfinite(d))
     throw Error("INVALID_VALUE", "Nonfinite number");
@@ -251,31 +251,29 @@ std::string increment(std::string s) {
   return "1" + s;
 }
 Json record_of(const Json &v) {
-  if (!v.is_object() || !v.contains("scope") || !v["scope"].is_string() ||
+  if (!v.is_object() || v.contains("scope") ||
       !v.contains("name") || !v["name"].is_string() ||
       (v.contains("deleted") && !v["deleted"].is_boolean()))
     throw Error("INVALID_RECORD", "Invalid record");
-  token(v["scope"]);
   token(v["name"]);
-  Json r = {{"scope", v["scope"]},
-            {"name", v["name"]},
+  Json r = {{"name", v["name"]},
             {"version", version_of(v.at("version"))},
             {"deleted", v.value("deleted", false)}};
   if (!r["deleted"].get<bool>())
     r["value"] = valid_value(v.at("value"));
   return r;
 }
-Json status_of(const Json &v, const std::string &id) {
+Json status_of(const Json &v, const std::string &id, const std::string &ns) {
   auto input = valid_value(v, 2048);
   auto invalid = []() {
     throw Error("INVALID_REPORT", "Invalid SDK instance status");
   };
-  if (!input.is_object() || input.value("instanceId", "") != id ||
+  if (!input.is_object() || !input.contains("namespace") || input["namespace"] != ns || input.value("instanceId", "") != id ||
       !std::regex_match(id, std::regex("[A-Za-z0-9_-]{1,128}")))
     invalid();
   Json s = Json::object();
   for (auto k : {"instanceId",
-                 "name",
+                 "namespace",
                  "sdk",
                  "version",
                  "runtime",
@@ -304,7 +302,7 @@ Json status_of(const Json &v, const std::string &id) {
                  "receivedMessages", "sentBytes", "receivedBytes"})
     if (s.contains(k) && (!s[k].is_number() || s[k].get<double>() < 0))
       invalid();
-  for (auto k : {"name", "sdk", "version", "runtime", "connection", "health"})
+  for (auto k : {"namespace", "sdk", "version", "runtime", "connection", "health"})
     if (s.contains(k) && !s[k].is_string())
       invalid();
   for (auto k : {"server", "lastSwitchReason"})
@@ -350,6 +348,21 @@ Json status_of(const Json &v, const std::string &id) {
     for (auto k :
          {"role", "leaderId", "members", "reason", "upstreamConnected"})
       s["mesh"][k] = m[k];
+  }
+  if (input.contains("messaging")) {
+    const auto &m = input["messaging"];
+    if (!m.is_object()) invalid();
+    s["messaging"] = Json::object();
+    if (m.contains("phase")) {
+      if (!m["phase"].is_string() || !std::regex_match(m["phase"].get<std::string>(), std::regex("offline|active|handoff|draining|closed"))) invalid();
+      s["messaging"]["phase"] = m["phase"];
+    }
+    for (auto k : {"subscriptions", "pendingRequests", "pendingMessages", "pendingBytes", "inFlightHandlers", "droppedMessages", "nativeDroppedMessages"})
+      if (m.contains(k)) {
+        if (!(std::string(k)=="nativeDroppedMessages" && m[k].is_null()) &&
+            (!m[k].is_number_integer() || m[k].get<double>() < 0 || m[k].get<double>() > 9007199254740991.0)) invalid();
+        s["messaging"][k] = m[k];
+      }
   }
   return s;
 }

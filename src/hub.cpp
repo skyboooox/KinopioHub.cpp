@@ -3,10 +3,10 @@
 #include <cmath>
 namespace kinopio::detail {
 thread_local int callback_depth = 0;
-State::State(Json opts) : options(std::move(opts)) {
-  if (!options.is_object())
-    throw Error("INVALID_OPTIONS", "Options must be an object");
-  const Json defaults{{"namespace", "default"}, {"healthInterval", 5000},
+State::State(std::string ns, Json opts) : namespace_name(std::move(ns)), options(std::move(opts)) {
+  if (!options.is_object() || options.contains("namespace") || options.contains("name"))
+    throw Error("INVALID_OPTIONS", "Options must be an object without namespace or name");
+  const Json defaults{{"healthInterval", 5000},
                       {"probeInterval", 15000}, {"timeout", 3000},
                       {"maxVariables", 10000},  {"maxMemoryBytes", 16777216},
                       {"maxInstances", 1024},   {"peerTimeout", 2400}};
@@ -57,9 +57,7 @@ State::State(Json opts) : options(std::move(opts)) {
       endpoint(address);
     }
   }
-  base = prefix(options.at("namespace"));
-  if (options.contains("name"))
-    token(options["name"]);
+  base = prefix(namespace_name);
 }
 State::~State() {
   if (worker.joinable()) {
@@ -70,6 +68,9 @@ State::~State() {
   }
 }
 void State::start() {
+  messaging = std::make_shared<Messaging>(namespace_name);
+  messaging->state = shared_from_this();
+  messaging->start();
   worker = std::thread([self = shared_from_this()] { self->run(); });
 }
 void State::open() const {
@@ -133,32 +134,30 @@ void State::error(const std::exception &e) {
   }
   notify();
 }
-void State::close() {
+void State::close(bool wait) {
+  if (messaging) messaging->close();
   std::shared_ptr<Transport> t;
+  bool first;
   {
     std::lock_guard l(mutex);
-    if (closed)
-      return;
-    closed = true;
-    connection = "closed";
-    t = transport;
-    transport.reset();
-    records = Json::object();
-    pending = Json::object();
-    reports = Json::object();
-    memory = 0;
-    cv.notify_all();
+    first = !closed;
+    if (first) {
+      closed = true;
+      connection = "closed";
+      t = std::move(transport);
+      records = Json::object(); pending = Json::object(); reports = Json::object();
+      memory = 0; cv.notify_all();
+    }
   }
-  if (t)
-    t->close();
-  notify();
-  if (worker.joinable() && worker.get_id() != std::this_thread::get_id() &&
-      callback_depth == 0)
-    worker.join();
-  {
-    std::lock_guard l(mutex);
-    listeners.clear();
+  if (t) t->close();
+  if (first) notify();
+  bool callback = false;
+  try { check_message_wait(); } catch (...) { callback = true; }
+  if (wait && !callback && worker.get_id() != std::this_thread::get_id()) {
+    std::lock_guard join_lock(worker_join);
+    if (worker.joinable()) worker.join();
   }
+  if (first) { std::lock_guard l(mutex); listeners.clear(); }
 }
 Json State::status() const {
   std::lock_guard l(mutex);
@@ -167,7 +166,7 @@ Json State::status() const {
     if (records.contains(i.key()))
       bytes += json_stringify(records[i.key()]).size();
   return {{"instanceId", instance},
-          {"name", options.value("name", instance)},
+          {"namespace", namespace_name},
           {"sdk", "cpp"},
           {"version", VERSION},
           {"runtime", "native / nats.c " + nats_client_version()},
@@ -196,6 +195,7 @@ Json State::status() const {
           {"health", !current_error.is_null()    ? "error"
                      : connection == "connected" ? "ok"
                                                  : "warning"},
+          {"messaging", messaging ? messaging->status() : Json::object()},
           {"currentError", current_error},
           {"lastError", last_error}};
 }
@@ -211,8 +211,10 @@ void State::wait_connected(int t) {
 }
 } // namespace kinopio::detail
 namespace kinopio {
-Hub::Hub(Json o)
-    : state_(std::make_shared<detail::State>(std::move(o))), instances(state_) {
+Hub::Hub() : Hub(detail::uuid()) {}
+Hub::Hub(std::nullopt_t, Json o) : Hub(detail::uuid(), std::move(o)) {}
+Hub::Hub(const std::string &ns, Json o)
+    : state_(std::make_shared<detail::State>(ns, std::move(o))), instances(state_) {
   state_->start();
 }
 Hub::~Hub() { close(); }
@@ -223,10 +225,12 @@ Hub &Hub::ready() {
   return *this;
 }
 Hub &Hub::connected(int t) {
+  detail::check_message_wait();
   state_->wait_connected(t);
   return *this;
 }
 void Hub::flush(int t) {
+  detail::check_message_wait();
   state_->wait_connected(t);
   state_->flush(state_->timeout(t));
 }
@@ -235,10 +239,5 @@ Stop Hub::watch(std::function<void(Json)> cb) const {
   auto s = state_;
   return s->watch([s, cb] { cb(s->status()); });
 }
-Scope Hub::scope(const std::string &n) const {
-  detail::token(n);
-  std::lock_guard l(state_->mutex);
-  state_->open();
-  return Scope(state_, n);
-}
+const std::string &Hub::namespaceName() const { return state_->namespace_name; }
 } // namespace kinopio

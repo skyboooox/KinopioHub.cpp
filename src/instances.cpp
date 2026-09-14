@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include <regex>
 namespace kinopio::detail {
 Json State::instances() const {
   std::lock_guard l(mutex);
@@ -40,7 +41,9 @@ void State::consume(const Message &m) {
   if (m.subject == base + ".sync") {
     if (!v.is_object() || !v.contains("instanceId") ||
         !v["instanceId"].is_string() || v["instanceId"] == instance ||
-        m.reply.rfind(base + ".inbox.", 0) != 0)
+        !std::regex_match(v["instanceId"].get<std::string>(), std::regex("[A-Za-z0-9_-]{1,128}")) ||
+        m.reply.rfind(base + ".inbox.", 0) != 0 ||
+        !std::regex_match(m.reply.substr((base + ".inbox.").size()), std::regex("[A-Za-z0-9_-]{1,128}")))
       return;
     Json snapshot;
     std::shared_ptr<Transport> t;
@@ -66,7 +69,7 @@ void State::consume(const Message &m) {
         v["interval"].get<long long>() < 1 ||
         v["interval"].get<long long>() > 2147483647)
       throw Error("INVALID_REPORT", "Invalid interval");
-    auto s = status_of(v.at("status"), id);
+    auto s = status_of(v.at("status"), id, namespace_name);
     {
       std::lock_guard l(mutex);
       if (!reports.contains(id) &&
@@ -78,16 +81,20 @@ void State::consume(const Message &m) {
                      {"interval", v["interval"]}};
     }
   } else {
-    if (m.subject.rfind(base + ".inbox.", 0) == 0) {
+    if (m.subject == base + ".inbox." + instance) {
       std::lock_guard l(mutex);
       if (monotonic() > sync_until)
         return;
     }
-    commit(record_of(v), false);
+    auto record = record_of(v);
+    if (m.subject != base + ".inbox." + instance &&
+        m.subject != token(namespace_name) + "." + token(record["name"]))
+      throw Error("INVALID_RECORD", "Record subject does not match its name");
+    commit(record, false);
   }
   notify(m.subject.rfind(base + ".health.", 0) == 0 ? ""
-         : v.contains("scope") && v.contains("name")
-             ? token(v["scope"]) + "." + token(v["name"])
+         : v.contains("name")
+             ? token(v["name"])
              : "");
 }
 } // namespace kinopio::detail

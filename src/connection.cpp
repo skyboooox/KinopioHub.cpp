@@ -14,10 +14,14 @@ void State::publish(const std::shared_ptr<Transport> &t,
   sent_bytes += data.size();
 }
 void State::flush(int ms, bool all) {
-  std::lock_guard serial(io);
+  const auto deadline = monotonic() + ms;
+  std::unique_lock serial(io, std::defer_lock);
+  if (!serial.try_lock_for(std::chrono::milliseconds(ms))) throw Error("TIMEOUT", "Flush lock deadline exceeded");
   std::shared_ptr<Transport> t;
   Json snapshot = Json::object();
   {
+    // Include state writes already accepted before drain selected its snapshot.
+    std::lock_guard accepted_writes(writes);
     std::lock_guard l(mutex);
     open();
     t = transport;
@@ -30,8 +34,10 @@ void State::flush(int ms, bool all) {
         snapshot[i.key()] = records[i.key()];
   }
   for (auto i = snapshot.begin(); i != snapshot.end(); ++i)
-    publish(t, base + ".updates." + i.key(), i.value());
-  t->flush(ms);
+    publish(t, token(namespace_name) + "." + i.key(), i.value());
+  const auto remaining = deadline - monotonic();
+  if (remaining <= 0) throw Error("TIMEOUT", "Flush deadline exceeded");
+  t->flush(static_cast<int>(remaining));
   {
     std::lock_guard l(mutex);
     open();
@@ -61,7 +67,7 @@ void State::connect_cycle() {
     throw Error("INVALID_OPTIONS", "servers must be URLs");
   {
     std::lock_guard l(mutex);
-    if (closed)
+    if (closed || draining)
       return;
     active = transport;
     active_url = url;
@@ -126,6 +132,7 @@ void State::connect_cycle() {
   if (best == candidates.end())
     best = candidates.begin();
   if (best == candidates.end()) {
+    messaging->retire(0);
     if (active)
       active->close();
     {
@@ -152,7 +159,7 @@ void State::connect_cycle() {
   if (activate) {
     auto candidate = best->t;
     try {
-      candidate->subscribe(base + ".updates.>");
+      candidate->subscribe(token(namespace_name) + ".*");
       candidate->subscribe(base + ".sync");
       candidate->subscribe(base + ".health.*");
       auto inbox = base + ".inbox." + instance;
@@ -165,12 +172,17 @@ void State::connect_cycle() {
         snapshot = records;
       }
       for (auto i = snapshot.begin(); i != snapshot.end(); ++i)
-        publish(candidate, base + ".updates." + i.key(), i.value());
+        publish(candidate, token(namespace_name) + "." + i.key(), i.value());
       candidate->flush(option("timeout"));
+      { std::lock_guard l(mutex); open(); if (draining) throw Error("DRAINING", "Hub is draining"); }
+      messaging->retire(active && active->connected() ? 5000 : 0);
+      if (active) active->close();
+      messaging->activate(candidate);
       {
         std::lock_guard serial(io);
         std::lock_guard l(mutex);
         open();
+        if (draining) throw Error("DRAINING", "Hub is draining");
         transport = candidate;
         url = best->url;
         rtt = best->rtt;
@@ -240,6 +252,7 @@ void State::run() {
     try {
       auto now = monotonic();
       if (t && !t->connected()) {
+        messaging->retire(0);
         std::lock_guard l(mutex);
         transport.reset();
         connection = "offline";
